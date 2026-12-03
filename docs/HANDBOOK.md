@@ -4,8 +4,6 @@
 
 Knowledge Hub lets employees ask questions about company documents and get answers with citations. Every person only ever sees the documents their access tags allow. This handbook lists every feature, follows each workflow from the browser to the database and back, and gives the instructions to install, run, test and operate the system.
 
-> A formatted version of this handbook is in [`handbook.html`](handbook.html). Open it in a browser.
-
 **At a glance:** 5 document formats · 768-dimension Nomic embeddings · 3 roles × 3 access tags · 104 automated tests + browser tests · 100% Hit@3 on the retrieval benchmark
 
 ## Contents

@@ -29,6 +29,11 @@ data/input/
 # Retrieval evaluation reports
 eval/results/
 
+# Local-only files (not part of the published project)
+docs/handbook.html
+test_image_description.py
+src/ingestion/file_detector.py
+
 # Frontend dependencies and build output
 frontend/node_modules/
 frontend/dist/
