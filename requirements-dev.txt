@@ -1,0 +1,7 @@
+# Development and test dependencies.
+# Install with: pip install -r requirements-dev.txt
+-r requirements.txt
+
+pytest==9.2.0
+pymupdf==2.1        # used by tests to create sample PDFs
+playwright==1.65.0  # browser end-to-end tests (tests/e2e); uses the installed Chrome

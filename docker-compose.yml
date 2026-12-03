@@ -1,0 +1,67 @@
+# Infrastructure for the Enterprise RAG system.
+#
+# Start everything:          docker compose up -d
+# Start only some services:  docker compose up -d qdrant postgres
+#
+# Ports are bound to 127.0.0.1 so the services are not reachable
+# from other machines. Passwords and keys are read from .env.
+
+name: enterprise-rag
+
+services:
+
+  # Vector database (version matches qdrant-client in requirements.txt)
+  qdrant:
+    image: qdrant/qdrant:v1.20.0
+    container_name: rag-qdrant
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6333:6333"
+    environment:
+      # Empty = no API key (local development only).
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Users, permissions, document metadata and chat history (Stage 4).
+  # Uses host port 5433 so it does not clash with a local PostgreSQL.
+  postgres:
+    image: postgres:17-alpine
+    container_name: rag-postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5433:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-enterprise_rag}
+      POSTGRES_USER: ${POSTGRES_USER:-rag_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Optional search-result cache. If you already run a Redis container
+  # on port 6379 (e.g. "enterprise-redis"), keep using it and do not
+  # start this service, or stop the other container first.
+  redis:
+    image: redis:7.4-alpine
+    container_name: rag-redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-}"]
+    volumes:
+      - redis_data:/data
+
+volumes:
+  qdrant_data:
+  postgres_data:
+  redis_data:
