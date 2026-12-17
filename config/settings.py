@@ -18,7 +18,7 @@ LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")  # (env)
 # -------------------------------
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-OPENAI_MODEL_NAME = "gpt-5-mini"
+OPENAI_MODEL_NAME = "gpt-6.1-terra"
 
 # Chunk metadata fields left out of the LLM prompt because they are
 # large and do not help answer questions (table_rows repeats the chunk text).

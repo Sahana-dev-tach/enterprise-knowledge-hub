@@ -220,6 +220,7 @@ def upload_documents(
             results.append(rejected(f"Unsupported file format: {extension or 'none'}"))
             continue
 
+        #  Once a document passes validation, it is saved to disk with a random name and queued for processing.
         stored_path = UPLOAD_DIR / f"{uuid.uuid4().hex}{extension}"
 
         try:
