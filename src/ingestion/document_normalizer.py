@@ -135,6 +135,12 @@ def normalise_document(file_path: str, extracted_content, access_tags: list[str]
                 paragraph_text = item["text"].strip()
 
                 if paragraph_text:
+
+                    # Mark headings like PDF headings, so the chunker
+                    # starts a new chunk at each section.
+                    if item.get("metadata", {}).get("is_heading"):
+                        content_type = "heading"
+
                     normalised_records.append(
                         build_record(content_type, paragraph_text, source_metadata())
                     )
