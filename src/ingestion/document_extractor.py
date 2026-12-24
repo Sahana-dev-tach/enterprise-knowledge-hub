@@ -23,7 +23,7 @@ from config.settings import (
     PROCESSED_IMAGES_DIR
 )
 from src.ingestion.file_validator import ensure_file_exists, compute_file_hash
-from src.ingestion.table_utils import rows_to_text
+from src.ingestion.table_utils import format_cell, rows_to_text
 from src.model_loading import MODEL_LOAD_LOCK
 
 # The shared Docling converter is used by one PDF at a time.
@@ -114,10 +114,14 @@ def extract_xlsx(file_path: str) -> list[dict]:
 
             rows = []
 
-            for row in worksheet.iter_rows(values_only=True):
+            for row in worksheet.iter_rows():
 
-                # Convert cell values into strings.
-                row_data = [str(value).strip() if value is not None else "" for value in row]
+                # Convert cells into text as Excel displays them
+                # (e.g. 0.08 formatted as a percentage becomes "8%").
+                row_data = [
+                    format_cell(cell.value, getattr(cell, "number_format", None))
+                    for cell in row
+                ]
 
                 # Remove empty cells at the end of each row.
                 while row_data and not row_data[-1]:

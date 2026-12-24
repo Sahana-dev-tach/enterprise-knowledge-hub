@@ -781,6 +781,96 @@ def test_stream_stopped_by_user_saves_nothing(env):
 
 
 # ----------------------------------
+# ORPHAN CHUNKS (STORED WITHOUT A DOCUMENT RECORD)
+# ----------------------------------
+
+def store_orphan(tmp_path, name, content) -> str:
+    """Store chunks the way main.py does: in Qdrant, with no database record."""
+
+    from src.ingestion import pipeline
+
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    result = pipeline.ingest_file(str(path), ["internal"])
+    assert result["status"] == pipeline.NEW
+    return result["document_id"]
+
+
+def test_orphan_chunks_are_never_searched(env, tmp_path):
+
+    store_orphan(tmp_path, "employees_sample.csv", "employee_id,salary\nEMP9999,99000\n")
+    viewer = client_for("viewer")
+
+    # Only orphan chunks exist: nothing may be found or sent to the model.
+    body = viewer.post("/api/chat/ask", json={"question": "What is the salary of EMP9999?"}).json()
+    assert body["citations"] == []
+    assert "could not find" in body["answer"]
+    assert env["openai"].prompts == []
+
+    # With a registered document, answers use it and never the orphan.
+    upload_one(client_for("editor"), "policy.txt", "EMP9999 works in Leeds.")
+    body = viewer.post("/api/chat/ask", json={"question": "EMP9999"}).json()
+    assert [c["document_name"] for c in body["citations"]] == ["policy.txt"]
+    assert "99000" not in env["openai"].prompts[-1]
+
+
+def test_cleanup_lists_then_deletes_orphans(env, tmp_path, capsys):
+
+    from api import cli
+    from src.vector_store.vector_store import count_chunks_by_document
+
+    orphan = store_orphan(tmp_path, "employees_sample.csv", "employee_id,salary\nEMP9999,99000\n")
+    upload_one(client_for("editor"), "policy.txt", "EMP1001 policy.")
+
+    cli.main(["cleanup-orphans"])
+    assert "employees_sample.csv" in capsys.readouterr().out
+    assert orphan in count_chunks_by_document()  # listing deletes nothing
+
+    cli.main(["cleanup-orphans", "--apply"])
+    assert "Deleted" in capsys.readouterr().out
+
+    remaining = count_chunks_by_document()
+    assert orphan not in remaining and len(remaining) == 1  # the uploaded document stays
+
+    cli.main(["cleanup-orphans"])
+    assert "No orphan chunks" in capsys.readouterr().out
+
+
+def test_cleanup_waits_while_documents_are_processing(env, tmp_path):
+
+    from api.services.document_service import delete_orphan_chunks
+    from src.vector_store.vector_store import count_chunks_by_document
+
+    orphan = store_orphan(tmp_path, "notes.txt", "Leftover notes.")
+
+    with get_db() as db:
+        db.add(Document(original_filename="busy.txt", stored_path="/x.txt", file_size=1,
+                        content_hash="f" * 64, access_tags=["internal"], status=DOCUMENT_QUEUED))
+
+    with get_db() as db:
+        with pytest.raises(document_service.InvalidInputError, match="still being processed"):
+            delete_orphan_chunks(db)
+
+    assert orphan in count_chunks_by_document()
+
+
+def test_deleting_a_failed_document_removes_its_chunks(env):
+
+    editor = client_for("editor")
+    document_id = upload_one(editor, "policy.txt", "EMP1001 policy.")
+
+    # Processing failed after the chunks had been stored.
+    with get_db() as db:
+        document = db.get(Document, document_id)
+        content_hash = document.content_hash
+        document.status = "failed"
+
+    assert document_exists(content_hash)
+    assert editor.delete(f"/api/documents/{document_id}").status_code == 204
+    assert not document_exists(content_hash)
+
+
+# ----------------------------------
 # HEALTH, HEADERS AND BACKGROUND PROCESSING
 # ----------------------------------
 

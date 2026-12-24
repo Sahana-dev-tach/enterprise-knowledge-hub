@@ -6,6 +6,8 @@ User administration from the command line.
     python -m api.cli list-users
     python -m api.cli deactivate-user --email someone@company.com
     python -m api.cli cleanup-sessions
+    python -m api.cli cleanup-orphans            # list chunks without a document
+    python -m api.cli cleanup-orphans --apply    # delete them
 
 Passwords are typed at a hidden prompt, never passed as arguments
 (arguments end up in shell history and process lists).
@@ -20,6 +22,7 @@ from sqlalchemy import select
 from api.database import get_db
 from api.errors import InvalidInputError
 from api.models import User
+from api.services.document_service import delete_orphan_chunks, find_orphan_chunks
 from api.services.auth_service import (
     create_user,
     deactivate_user,
@@ -74,9 +77,31 @@ def command_cleanup_sessions(args):
         print(f"Deleted {delete_expired_sessions(db)} expired session(s).")
 
 
+def command_cleanup_orphans(args):
+    """List (or with --apply, delete) searchable chunks that belong to no document."""
+
+    with get_db() as db:
+        orphans = delete_orphan_chunks(db) if args.apply else find_orphan_chunks(db)
+
+    if not orphans:
+        print("No orphan chunks found.")
+        return
+
+    for content_hash, info in sorted(orphans.items(), key=lambda item: str(item[1]["source"])):
+        print(f"{info['chunks']:>6} chunks  {content_hash[:12]}  {info['source']}")
+
+    total = sum(info["chunks"] for info in orphans.values())
+
+    if args.apply:
+        print(f"Deleted {total} chunk(s) from {len(orphans)} document(s).")
+    else:
+        print(f"{total} chunk(s) from {len(orphans)} document(s) belong to no document. "
+              "Run again with --apply to delete them.")
+
+
 def build_parser() -> argparse.ArgumentParser:
 
-    parser = argparse.ArgumentParser(description="Enterprise RAG user administration")
+    parser = argparse.ArgumentParser(description="Enterprise RAG administration")
     commands = parser.add_subparsers(dest="command", required=True)
 
     create = commands.add_parser("create-user", help="create a user account")
@@ -100,6 +125,12 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("cleanup-sessions", help="delete expired sessions").set_defaults(
         handler=command_cleanup_sessions
     )
+
+    orphans = commands.add_parser(
+        "cleanup-orphans", help="list or delete chunks that belong to no document"
+    )
+    orphans.add_argument("--apply", action="store_true", help="delete them (default: only list)")
+    orphans.set_defaults(handler=command_cleanup_orphans)
 
     return parser
 

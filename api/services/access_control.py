@@ -22,7 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from api.errors import PermissionDeniedError, NotFoundError, InvalidInputError
-from api.models import Document, User, DOCUMENT_READY
+from api.models import Document, User, DOCUMENT_PROCESSING, DOCUMENT_QUEUED, DOCUMENT_READY
 from api.services.auth_service import clean_access_tags
 
 # Actions
@@ -164,6 +164,31 @@ def validate_upload_tags(user: User, requested_tags: list[str]) -> list[str]:
 # SEARCH SCOPE
 # --------------------------------
 
+# Documents whose chunks may be searched. Queued and processing are
+# included because a document being replaced keeps its previous
+# version (its current content hash) searchable until the new one is
+# ready; a brand-new upload has no chunks yet, so it adds nothing.
+SEARCHABLE_STATUSES = (DOCUMENT_QUEUED, DOCUMENT_PROCESSING, DOCUMENT_READY)
+
+
+def searchable_content_hashes(db: Session, user: User) -> list[str]:
+    """
+    Content hashes (Qdrant document IDs) of every registered document
+    the user may search. Chunks in Qdrant that belong to no document
+    here - e.g. left by the command-line tool, or by a document whose
+    processing failed - are therefore never searched.
+    """
+
+    documents = db.scalars(
+        select(Document).where(
+            Document.status.in_(SEARCHABLE_STATUSES),
+            Document.content_hash.is_not(None)
+        )
+    ).all()
+
+    return sorted({doc.content_hash for doc in documents if can_access_document(user, doc)})
+
+
 def resolve_search_scope(
     db: Session,
     user: User,
@@ -174,9 +199,10 @@ def resolve_search_scope(
 
     Returns:
         {"permissions": [...access tags...],
-         "qdrant_document_ids": None (search everything accessible)
-                                or [...content hashes of attached documents...]}
+         "qdrant_document_ids": [...content hashes to search...]}
 
+    Without attachments, every registered document the user may access
+    is searched; an empty list means there is nothing to search.
     Attached documents must exist, be accessible and be ready.
     """
 
@@ -188,7 +214,7 @@ def resolve_search_scope(
         raise PermissionDeniedError("Your account has no document access.")
 
     if not document_ids:
-        return {"permissions": permissions, "qdrant_document_ids": None}
+        return {"permissions": permissions, "qdrant_document_ids": searchable_content_hashes(db, user)}
 
     qdrant_document_ids = []
 

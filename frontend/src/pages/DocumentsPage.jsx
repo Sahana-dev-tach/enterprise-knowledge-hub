@@ -43,11 +43,14 @@ function UploadPanel({ onUploaded }) {
   const [error, setError] = useState('')
 
   const addFiles = (fileList) => {
+    // Copy the files now: the browser empties the list when the file
+    // input is reset straight after choosing, before React reads it.
+    const picked = Array.from(fileList)
     setResults(null)
     setError('')
     setFiles((current) => {
       const known = new Set(current.map((f) => `${f.file.name}:${f.file.size}`))
-      const added = Array.from(fileList)
+      const added = picked
         .filter((file) => !known.has(`${file.name}:${file.size}`))
         .map((file) => ({ file, problem: checkFile(file) }))
       return [...current, ...added].slice(0, MAX_FILES)

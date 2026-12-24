@@ -75,6 +75,60 @@ def split_if_needed(text: str) -> list[str]:
     return [text]
 
 
+def table_header(lines: list[str]) -> list[str]:
+    """
+    The header of a table in " | " text form: the row with the most
+    cells among the first five, plus any title rows above it.
+    """
+
+    first_rows = lines[:5]
+    cell_counts = [line.count(" | ") + 1 for line in first_rows]
+
+    return lines[:cell_counts.index(max(cell_counts)) + 1]
+
+
+def split_table(text: str) -> list[str]:
+    """
+    Split a table longer than CHUNK_SIZE into chunks of whole rows and
+    repeat the header in every chunk, so each chunk says what its
+    columns mean (e.g. "employee_id | Grade | Salary (£)").
+    """
+
+    if len(text) <= CHUNK_SIZE:
+        return [text]
+
+    lines = text.split("\n")
+    header_lines = table_header(lines)
+    header = "\n".join(header_lines)
+
+    # An unusually long header would leave little room for rows.
+    if len(header) > CHUNK_SIZE // 3:
+        return text_splitter.split_text(text)
+
+    parts = []
+    rows: list[str] = []
+    size = len(header)
+
+    for line in lines[len(header_lines):]:
+
+        if rows and size + 1 + len(line) > CHUNK_SIZE:
+            parts.append("\n".join([header, *rows]))
+            rows, size = [], len(header)
+
+        rows.append(line)
+        size += 1 + len(line)
+
+    if rows:
+        parts.append("\n".join([header, *rows]))
+
+    # A single row longer than the limit is split like ordinary text.
+    return [
+        piece
+        for part in parts
+        for piece in (text_splitter.split_text(part) if len(part) > CHUNK_SIZE else [part])
+    ]
+
+
 def build_chunk(
     source_record: dict,
     content_type: str,
@@ -118,7 +172,9 @@ def chunk_documents(normalised_records: list[dict]) -> list[dict]:
     ):
         """Split the text if needed and add each part as a chunk."""
 
-        for part in split_if_needed(text):
+        parts = split_table(text) if content_type == "table" else split_if_needed(text)
+
+        for part in parts:
             chunks.append(
                 build_chunk(
                     source_record,

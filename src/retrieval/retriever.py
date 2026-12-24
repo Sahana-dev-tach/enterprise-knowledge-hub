@@ -102,10 +102,21 @@ def build_access_filter(
     )
 
 
+def searches_nothing(document_ids: list[str] | None) -> bool:
+    """
+    True for an empty document list: the search scope contains no
+    documents, so nothing may be returned. (None means "no document
+    filter", used by the command line and the evaluation.)
+    """
+
+    return document_ids is not None and len(document_ids) == 0
+
+
 def document_conditions(document_ids: list[str] | None) -> list[FieldCondition]:
     """
     Return a condition limiting a search to specific documents,
-    or no condition when `document_ids` is empty or None.
+    or no condition when `document_ids` is None.
+    Callers must check searches_nothing() first.
     """
 
     if not document_ids:
@@ -198,7 +209,7 @@ def keyword_search(
     if not has_valid_query(query, top_k) or not has_valid_permissions(user_permissions):
         return []
 
-    if not search_collection_exists():
+    if searches_nothing(document_ids) or not search_collection_exists():
         return []
 
     # Extract identifiers from the query.
@@ -384,7 +395,7 @@ def retrieve_chunks(
     if not has_valid_query(query, top_k) or not has_valid_permissions(user_permissions):
         return []
 
-    if not search_collection_exists():
+    if searches_nothing(document_ids) or not search_collection_exists():
         return []
 
     # Step 1: Generate a cache key (includes the document filter).

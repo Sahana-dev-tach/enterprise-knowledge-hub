@@ -326,7 +326,23 @@ def test_search_scope_comes_from_database(db_session):
     with get_db() as db:
         scope = ac.resolve_search_scope(db, user)
 
-    assert scope == {"permissions": ["internal", "pii"], "qdrant_document_ids": None}
+    # No documents registered yet: nothing to search (never "no filter").
+    assert scope == {"permissions": ["internal", "pii"], "qdrant_document_ids": []}
+
+
+def test_search_scope_lists_only_registered_accessible_documents(db_session):
+
+    user = make_user(tags=["internal"])
+    ready = make_document(tags=["internal"], content_hash="a" * 64)
+    being_replaced = make_document(tags=["internal"], status=DOCUMENT_QUEUED, content_hash="b" * 64)
+    make_document(tags=["internal"], status=DOCUMENT_FAILED, content_hash="c" * 64)
+    make_document(tags=["internal", "pii"], content_hash="d" * 64)
+
+    with get_db() as db:
+        scope = ac.resolve_search_scope(db, user)
+
+    # Failed documents and documents the user may not access are left out.
+    assert scope["qdrant_document_ids"] == sorted([ready.content_hash, being_replaced.content_hash])
 
 
 def test_attached_documents_are_checked(db_session):

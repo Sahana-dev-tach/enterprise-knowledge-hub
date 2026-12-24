@@ -15,7 +15,7 @@ from collections import Counter
 from pathlib import Path, PureWindowsPath
 from typing import BinaryIO
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from api.database import get_db
@@ -54,7 +54,7 @@ from config.settings import (
 )
 from src.cache.redis_cache import invalidate_cache
 from src.ingestion import pipeline
-from src.vector_store.vector_store import delete_document, get_stored_source_path
+from src.vector_store.vector_store import count_chunks_by_document, delete_document, get_stored_source_path
 
 logger = logging.getLogger(__name__)
 
@@ -419,12 +419,9 @@ def delete_document_for_user(db: Session, user: User, document_id: str):
     content_hash = document.content_hash
     stored_path = document.stored_path
 
-    # Only remove chunks no other document uses.
-    if (
-        content_hash
-        and document.status == DOCUMENT_READY
-        and not find_active_document_with_content(db, content_hash, exclude_id=document.id)
-    ):
+    # Remove its chunks whatever its status (processing can fail after
+    # the chunks were stored), unless another document uses the same content.
+    if content_hash and not find_active_document_with_content(db, content_hash, exclude_id=document.id):
         delete_document(content_hash)
 
     db.delete(document)
@@ -436,6 +433,65 @@ def delete_document_for_user(db: Session, user: User, document_id: str):
     invalidate_cache()
 
     logger.info("User %s deleted document %s", user.email, document_id)
+
+
+# --------------------------------
+# ORPHAN CHUNKS
+# --------------------------------
+
+def find_orphan_chunks(db: Session) -> dict[str, dict]:
+    """
+    Chunks in Qdrant that belong to no active document in the database:
+    {content hash: {"chunks": count, "source": stored file name}}.
+
+    They come from the command-line tool (main.py), which stores chunks
+    without a database record, or from documents whose processing failed.
+    Questions never search them (see access_control.searchable_content_hashes),
+    but they take up space and can be removed with delete_orphan_chunks.
+    """
+
+    registered = set(db.scalars(
+        select(Document.content_hash).where(
+            Document.status.in_(ACTIVE_STATUSES),
+            Document.content_hash.is_not(None)
+        )
+    ))
+
+    return {
+        content_hash: info
+        for content_hash, info in count_chunks_by_document().items()
+        if content_hash not in registered
+    }
+
+
+def delete_orphan_chunks(db: Session) -> dict[str, dict]:
+    """
+    Delete orphan chunks and return what was deleted. Refused while
+    documents are being processed: a replacement stores its new chunks
+    before the database is updated, so they would look like orphans.
+    """
+
+    busy = db.scalar(
+        select(func.count()).select_from(Document).where(
+            Document.status.in_((DOCUMENT_QUEUED, DOCUMENT_PROCESSING))
+        )
+    )
+
+    if busy:
+        raise InvalidInputError(
+            f"{busy} document(s) are still being processed. Try again when processing has finished."
+        )
+
+    orphans = find_orphan_chunks(db)
+
+    for content_hash in orphans:
+        delete_document(content_hash)
+
+    if orphans:
+        invalidate_cache()
+        logger.info("Deleted orphan chunks of %d document(s)", len(orphans))
+
+    return orphans
 
 
 # --------------------------------

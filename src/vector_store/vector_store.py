@@ -328,6 +328,41 @@ def get_stored_source_path(document_id: str) -> str | None:
     return point.payload.get("source_path")
 
 
+def count_chunks_by_document() -> dict[str, dict]:
+    """
+    Return {document_id: {"chunks": count, "source": file name}} for
+    every document stored in the collection (reads payloads only).
+    """
+
+    documents: dict[str, dict] = {}
+
+    with qdrant_connection() as client:
+
+        if not collection_exists(client):
+            return documents
+
+        offset = None
+
+        while True:
+            points, offset = client.scroll(
+                collection_name=QDRANT_COLLECTION_NAME,
+                limit=500,
+                offset=offset,
+                with_payload=["document_id", "source"],
+                with_vectors=False
+            )
+
+            for point in points:
+                payload = point.payload or {}
+                entry = documents.setdefault(
+                    payload.get("document_id"), {"chunks": 0, "source": payload.get("source")}
+                )
+                entry["chunks"] += 1
+
+            if offset is None:
+                return documents
+
+
 def delete_document(document_id: str):
     """
     Delete all chunks belonging to a document from Qdrant.
