@@ -1,4 +1,5 @@
 from textwrap import dedent
+from typing import Iterator
 
 from openai import OpenAI
 
@@ -76,6 +77,49 @@ def format_chunk_for_prompt(index: int, chunk: dict) -> str:
     )
 
 
+NO_CONTEXT_ANSWER = "I could not find relevant information in the available documents."
+
+# Instructions for the LLM. dedent() removes the code indentation
+# so it is not sent to the model.
+ANSWER_INSTRUCTIONS = dedent("""
+    You are an Enterprise Knowledge Assistant.
+
+    Answer the user's question using ONLY the information
+    provided in the retrieved document context.
+
+    Instructions:
+    1. Do not use outside knowledge.
+    2. Do not invent facts or information.
+    3. If the answer is not available in the context,
+       clearly say that the information was not found
+       in the available documents.
+    4. Give a clear and concise answer.
+    5. Mention the document name and page or section
+       when that information is available.
+""").strip()
+
+
+def validate_question(query: str):
+    if not query or not query.strip():
+        raise ValueError("Question cannot be empty.")
+
+
+def build_prompt(query: str, retrieved_chunks: list[dict]) -> str:
+    """Build the LLM prompt from the instructions, chunks and question."""
+
+    context = "\n".join(
+        format_chunk_for_prompt(index, chunk)
+        for index, chunk in enumerate(retrieved_chunks, start=1)
+    )
+
+    return (
+        f"{ANSWER_INSTRUCTIONS}\n\n"
+        f"Retrieved Document Context:\n{context}\n"
+        f"User Question:\n{query}\n\n"
+        f"Answer:"
+    )
+
+
 def generate_answer(
     query: str,
     retrieved_chunks: list[dict]
@@ -84,65 +128,45 @@ def generate_answer(
     Generate an answer using retrieved document chunks.
     """
 
-    # Step 1: Validate the user question.
-    if not query or not query.strip():
-        raise ValueError("Question cannot be empty.")
+    validate_question(query)
 
-    # Step 2: Check whether any relevant chunks were retrieved.
     if not retrieved_chunks:
-        return {
-            "answer": "I could not find relevant information in the available documents.",
-            "sources": []
-        }
+        return {"answer": NO_CONTEXT_ANSWER, "sources": []}
 
-    # Step 3: Prepare the retrieved document context.
-    context_parts = []
-    sources = []
-
-    for index, chunk in enumerate(retrieved_chunks, start=1):
-
-        context_parts.append(format_chunk_for_prompt(index, chunk))
-
-        # Collect source information.
-        sources.append({
+    sources = [
+        {
             "document": chunk.get("source"),
             "content_type": chunk.get("content_type"),
             "metadata": chunk.get("metadata", {})
-        })
+        }
+        for chunk in retrieved_chunks
+    ]
 
-    context = "\n".join(context_parts)
+    answer = ask_openai(build_prompt(query, retrieved_chunks)).strip()
 
-    # Step 4: Create instructions for the LLM.
-    # dedent() removes the code indentation so it is not sent to the model.
-    instructions = dedent("""
-        You are an Enterprise Knowledge Assistant.
+    return {"answer": answer, "sources": sources}
 
-        Answer the user's question using ONLY the information
-        provided in the retrieved document context.
 
-        Instructions:
-        1. Do not use outside knowledge.
-        2. Do not invent facts or information.
-        3. If the answer is not available in the context,
-           clearly say that the information was not found
-           in the available documents.
-        4. Give a clear and concise answer.
-        5. Mention the document name and page or section
-           when that information is available.
-    """).strip()
+def stream_answer(query: str, retrieved_chunks: list[dict]) -> Iterator[str]:
+    """
+    Same as generate_answer, but yields the answer in pieces as the
+    model writes it. Closing the generator (e.g. when the user leaves)
+    also closes the connection to OpenAI.
+    """
 
-    prompt = (
-        f"{instructions}\n\n"
-        f"Retrieved Document Context:\n{context}\n"
-        f"User Question:\n{query}\n\n"
-        f"Answer:"
+    validate_question(query)
+
+    if not retrieved_chunks:
+        yield NO_CONTEXT_ANSWER
+        return
+
+    stream = get_openai_client().responses.create(
+        model=OPENAI_MODEL_NAME,
+        input=build_prompt(query, retrieved_chunks),
+        stream=True
     )
 
-    # Step 5-6: Send the prompt to OpenAI and extract the answer.
-    answer = ask_openai(prompt).strip()
-
-    # Step 7: Return the answer and source information.
-    return {
-        "answer": answer,
-        "sources": sources
-    }
+    with stream:
+        for event in stream:
+            if event.type == "response.output_text.delta":
+                yield event.delta

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
 import Icon from '../components/Icon'
+import Markdown from '../components/Markdown'
 import { Alert, Button, FileTypeIcon, Modal, Spinner } from '../components/ui'
 import { timeAgo } from '../utils/format'
 
@@ -94,7 +95,15 @@ function Message({ message, documentNames }) {
         <div className={`rounded-2xl rounded-tl-md px-4 py-3 text-sm ring-1 ${
           blocked ? 'bg-amber-50 text-amber-900 ring-amber-200' : 'bg-white text-slate-800 ring-slate-200'
         }`}>
-          <p className="whitespace-pre-wrap leading-relaxed">{message.content}</p>
+          <div className="answer leading-relaxed">
+            <Markdown
+              text={message.content}
+              streaming={message.streaming}
+              after={message.streaming && (
+                <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-sm bg-slate-400 align-text-bottom" aria-hidden="true" />
+              )}
+            />
+          </div>
         </div>
         {message.citations?.length > 0 && (
           <div className="mt-3">
@@ -194,6 +203,11 @@ export default function AssistantPage() {
   const [error, setError] = useState('')
   const bottomRef = useRef(null)
   const inputRef = useRef(null)
+  const streamRef = useRef(null) // AbortController of the answer being streamed
+
+  // Stop a running answer (switching conversation, leaving the page).
+  const stopStreaming = () => streamRef.current?.abort()
+  useEffect(() => stopStreaming, [])
 
   const readyDocuments = useMemo(() => documents.filter((doc) => doc.status === 'ready'), [documents])
   const documentNames = useMemo(() => Object.fromEntries(documents.map((doc) => [doc.id, doc.filename])), [documents])
@@ -207,9 +221,12 @@ export default function AssistantPage() {
     if (location.state?.attach) navigate(location.pathname, { replace: true })
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [messages, asking])
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: asking ? 'auto' : 'smooth' })
+  }, [messages, asking])
 
   const openSession = async (id) => {
+    stopStreaming()
     setHistoryOpen(false)
     setError('')
     setLoadingSession(true)
@@ -225,6 +242,7 @@ export default function AssistantPage() {
   }
 
   const newChat = () => {
+    stopStreaming()
     setActiveSessionId(null)
     setMessages([])
     setAttached([])
@@ -250,30 +268,56 @@ export default function AssistantPage() {
     setError('')
     setQuestion('')
     setAsking(true)
-    setMessages((current) => [...current, { id: `local-${Date.now()}`, role: 'user', content: trimmed, attached_document_ids: attached }])
+
+    const answerId = `local-${Date.now()}-answer`
+    const updateAnswer = (change) => setMessages((current) => current.map(
+      (message) => (message.id === answerId ? { ...message, ...change(message) } : message)
+    ))
+
+    setMessages((current) => [
+      ...current,
+      { id: `local-${Date.now()}`, role: 'user', content: trimmed, attached_document_ids: attached },
+      { id: answerId, role: 'assistant', content: '', streaming: true }
+    ])
+
+    const controller = new AbortController()
+    streamRef.current = controller
+    let finished = false
 
     try {
-      const response = await api.post('/chat/ask', {
+      await api.stream('/chat/ask/stream', {
         question: trimmed,
         document_ids: attached,
         chat_session_id: activeSessionId
-      })
-      setMessages((current) => [...current, {
-        id: `local-${Date.now()}-answer`,
-        role: 'assistant',
-        content: response.answer,
-        citations: response.citations,
-        blocked: response.blocked
-      }])
-      if (!activeSessionId) {
-        setActiveSessionId(response.chat_session_id)
-        loadSessions()
-      }
+      }, (event, data) => {
+        if (event === 'delta') {
+          updateAnswer((message) => ({ content: message.content + data.text }))
+        } else if (event === 'done') {
+          finished = true
+          updateAnswer(() => ({
+            content: data.answer, citations: data.citations, blocked: data.blocked, streaming: false
+          }))
+          if (!activeSessionId) {
+            setActiveSessionId(data.chat_session_id)
+            loadSessions()
+          }
+        } else if (event === 'error') {
+          throw new Error(data.message)
+        }
+      }, controller.signal)
+
+      if (!finished) throw new Error('The answer was interrupted. Please try again.')
     } catch (err) {
-      setError(err.message)
-      setMessages((current) => current.slice(0, -1))
-      setQuestion(trimmed)
+      if (err.name !== 'AbortError') {
+        // Nothing was saved: remove the question and partial answer, and
+        // put the question back so it can be sent again.
+        setError(err.message)
+        setMessages((current) => current.filter((message) => message.id !== answerId).slice(0, -1))
+        setQuestion(trimmed)
+      }
     } finally {
+      controller.abort() // releases the connection if it is still open
+      if (streamRef.current === controller) streamRef.current = null
       setAsking(false)
       inputRef.current?.focus()
     }
@@ -370,12 +414,14 @@ export default function AssistantPage() {
                 </div>
               </div>
             ) : (
-              messages.map((message) => (
-                <Message key={message.id} message={message} documentNames={documentNames} />
-              ))
+              messages
+                .filter((message) => !(message.streaming && !message.content))
+                .map((message) => (
+                  <Message key={message.id} message={message} documentNames={documentNames} />
+                ))
             )}
 
-            {asking && (
+            {asking && !messages.some((message) => message.streaming && message.content) && (
               <div className="flex items-center gap-3 text-sm text-slate-500">
                 <span className="flex h-8 w-8 items-center justify-center rounded-full bg-brand-50 text-brand-600">
                   <Spinner className="h-4 w-4" />

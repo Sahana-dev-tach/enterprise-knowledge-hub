@@ -101,7 +101,9 @@ def create_app() -> FastAPI:
             f"{API_PREFIX}/docs"
         ):
             # API responses can contain confidential data: never cache them.
-            response.headers["Cache-Control"] = "no-store"
+            # (Keep a stricter value a route already set, e.g. for streaming.)
+            if "no-store" not in response.headers.get("Cache-Control", ""):
+                response.headers["Cache-Control"] = "no-store"
 
         return response
 

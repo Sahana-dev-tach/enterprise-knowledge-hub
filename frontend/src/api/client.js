@@ -68,6 +68,52 @@ async function request(method, path, json) {
   return data
 }
 
+// POST a request and read a Server-Sent Events reply as it arrives.
+// Calls onEvent(name, data) for each event. (EventSource cannot be
+// used: it only sends GET requests without a body.)
+// Errors before streaming starts (401, 403, 404...) throw ApiError
+// like any other request. Pass an AbortSignal to stop early.
+async function stream(path, json, onEvent, signal) {
+  let response
+  try {
+    response = await fetch(API_BASE + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', [CSRF_HEADER]: readCookie(CSRF_COOKIE) },
+      credentials: 'same-origin',
+      body: JSON.stringify(json),
+      signal
+    })
+  } catch (err) {
+    if (err.name === 'AbortError') throw err
+    throw new ApiError('Cannot reach the server. Check your connection.', 0, null)
+  }
+
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    throw handleError(response.status, data)
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+
+  const emit = (frame) => {
+    const name = frame.match(/^event: (.*)$/m)?.[1]
+    const data = frame.match(/^data: (.*)$/m)?.[1]
+    if (name && data) onEvent(name, JSON.parse(data))
+  }
+
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const frames = buffer.split('\n\n')
+    buffer = frames.pop() // an unfinished frame waits for more data
+    frames.forEach(emit)
+  }
+  if (buffer.trim()) emit(buffer)
+}
+
 // Upload with progress reporting (fetch cannot report upload progress).
 function upload(method, path, formData, onProgress) {
   return new Promise((resolve, reject) => {
@@ -100,6 +146,7 @@ function upload(method, path, formData, onProgress) {
 export const api = {
   get: (path) => request('GET', path),
   post: (path, json) => request('POST', path, json),
+  stream: (path, json, onEvent, signal) => stream(path, json, onEvent, signal),
   patch: (path, json) => request('PATCH', path, json),
   delete: (path) => request('DELETE', path),
   upload: (path, formData, onProgress) => upload('POST', path, formData, onProgress),

@@ -1,6 +1,7 @@
 """Knowledge Assistant: ask questions and view conversation history."""
 
 from fastapi import APIRouter, Depends
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from api.dependencies import db_session, current_user
@@ -21,6 +22,29 @@ def ask(body: AskRequest, db: Session = Depends(db_session),
 
     return chat_service.ask_question(
         db, user, body.question, body.document_ids, body.chat_session_id
+    )
+
+
+@router.post("/ask/stream")
+def ask_stream(body: AskRequest, db: Session = Depends(db_session),
+               user: User = Depends(current_user)):
+    """
+    Ask a question and receive the answer as Server-Sent Events while
+    it is written (see chat_service.stream_question for the events).
+    Login, CSRF, permission and conversation checks happen first, so
+    they fail with normal HTTP errors before streaming starts.
+    """
+
+    chat_service.check_question(db, user, body.document_ids, body.chat_session_id)
+
+    return StreamingResponse(
+        chat_service.stream_question(
+            user.id, body.question, body.document_ids, body.chat_session_id
+        ),
+        media_type="text/event-stream",
+        # no-transform and X-Accel-Buffering stop proxies from holding
+        # the stream back and sending it all at once.
+        headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"}
     )
 
 

@@ -5,16 +5,20 @@ Permissions always come from the logged-in user's database record
 (see access_control.resolve_search_scope), never from the request.
 """
 
+import json
 import logging
+from typing import Callable, Iterator
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from api.errors import NotFoundError
+from api.database import get_db
+from api.errors import AuthenticationError, InvalidInputError, NotFoundError, PermissionDeniedError
 from api.models import ChatMessage, ChatSession, Document, User, DOCUMENT_READY
 from api.services.access_control import can_access_document, resolve_search_scope
-from src.answer_generation.question_answering import answer_question
+from src.answer_generation.answer_generator import stream_answer
+from src.answer_generation.question_answering import answer_question, prepare_answer
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +129,69 @@ def get_or_create_chat_session(
     return chat_session
 
 
+def display_name_lookup(db: Session, user: User) -> Callable[[dict], str | None]:
+    """
+    Return a function giving the original upload name of a chunk's
+    document. Names for the language model and citations come from the
+    database, looked up once per document.
+    """
+
+    name_cache: dict[str, Document] = {}
+
+    def display_name_for(chunk: dict) -> str | None:
+        content_hash = chunk.get("document_id")
+        if content_hash not in name_cache:
+            name_cache.update(ready_documents_by_hash(db, user, {content_hash}))
+        document = name_cache.get(content_hash)
+        return document.original_filename if document else None
+
+    return display_name_for
+
+
+def answer_outcome(db: Session, user: User, result: dict, answer: str | None) -> tuple[str, list[dict], bool]:
+    """
+    Turn a question-answering result into (answer, citations, blocked).
+    "Nothing relevant found" is shown as a normal answer, not as blocked.
+    """
+
+    if result["blocked"]:
+        no_results = result["reason"] in NO_RESULT_REASONS
+        return (NO_RESULTS_MESSAGE if no_results else result["reason"]), [], not no_results
+
+    hashes = {chunk.get("document_id") for chunk in result["chunks"]}
+    citations = build_citations(result["chunks"], ready_documents_by_hash(db, user, hashes))
+
+    return answer, citations, False
+
+
+def save_exchange(
+    db: Session,
+    chat_session: ChatSession,
+    question: str,
+    document_ids: list[str] | None,
+    answer: str,
+    citations: list[dict]
+):
+    """Add the question and answer to the conversation."""
+
+    db.add(ChatMessage(
+        chat_session_id=chat_session.id, role="user",
+        content=question, attached_document_ids=list(dict.fromkeys(document_ids or []))
+    ))
+    db.add(ChatMessage(
+        chat_session_id=chat_session.id, role="assistant",
+        content=answer, citations=citations
+    ))
+
+    # The conversation may have been deleted (e.g. in another browser tab)
+    # while the answer was being generated.
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise NotFoundError("This conversation was deleted while the answer was being prepared.")
+
+
 def ask_question(
     db: Session,
     user: User,
@@ -140,53 +207,15 @@ def ask_question(
     scope = resolve_search_scope(db, user, document_ids)
     chat_session = get_or_create_chat_session(db, user, chat_session_id, question)
 
-    # Names for the language model and citations come from the database,
-    # looked up once for all retrieved chunks.
-    name_cache: dict[str, Document] = {}
-
-    def display_name_for(chunk: dict) -> str | None:
-        content_hash = chunk.get("document_id")
-        if content_hash not in name_cache:
-            name_cache.update(ready_documents_by_hash(db, user, {content_hash}))
-        document = name_cache.get(content_hash)
-        return document.original_filename if document else None
-
     result = answer_question(
         question,
         scope["permissions"],
         document_ids=scope["qdrant_document_ids"],
-        display_name_for=display_name_for
+        display_name_for=display_name_lookup(db, user)
     )
 
-    if result["blocked"]:
-        no_results = result["reason"] in NO_RESULT_REASONS
-        answer = NO_RESULTS_MESSAGE if no_results else result["reason"]
-        citations = []
-        blocked = not no_results
-    else:
-        answer = result["answer"]
-        hashes = {chunk.get("document_id") for chunk in result["chunks"]}
-        citations = build_citations(result["chunks"], ready_documents_by_hash(db, user, hashes))
-        blocked = False
-
-    attached = list(dict.fromkeys(document_ids or []))
-
-    db.add(ChatMessage(
-        chat_session_id=chat_session.id, role="user",
-        content=question, attached_document_ids=attached
-    ))
-    db.add(ChatMessage(
-        chat_session_id=chat_session.id, role="assistant",
-        content=answer, citations=citations
-    ))
-
-    # The conversation may have been deleted (e.g. in another browser tab)
-    # while the answer was being generated.
-    try:
-        db.flush()
-    except IntegrityError:
-        db.rollback()
-        raise NotFoundError("This conversation was deleted while the answer was being prepared.")
+    answer, citations, blocked = answer_outcome(db, user, result, result["answer"])
+    save_exchange(db, chat_session, question, document_ids, answer, citations)
 
     return {
         "chat_session_id": chat_session.id,
@@ -194,6 +223,103 @@ def ask_question(
         "blocked": blocked,
         "citations": citations,
     }
+
+
+# --------------------------------
+# ASK WITH STREAMING (Server-Sent Events)
+# --------------------------------
+
+STREAM_ERROR_MESSAGE = "The answer could not be completed. Please try again."
+
+
+def sse_event(event: str, data: dict) -> str:
+    """Format one Server-Sent Event."""
+
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+def check_question(db: Session, user: User, document_ids: list[str] | None, chat_session_id: str | None):
+    """
+    Checks that must fail with a normal HTTP error (403, 404, 400)
+    before streaming starts: permissions, attached documents and
+    ownership of the conversation.
+    """
+
+    resolve_search_scope(db, user, document_ids)
+
+    if chat_session_id:
+        get_owned_chat_session(db, user, chat_session_id)
+
+
+def stream_question(
+    user_id: str,
+    question: str,
+    document_ids: list[str] | None = None,
+    chat_session_id: str | None = None
+) -> Iterator[str]:
+    """
+    Answer a question as a stream of Server-Sent Events:
+
+        status - searching has started
+        delta  - the next piece of the answer text
+        done   - {chat_session_id, answer, blocked, citations}
+        error  - {message}; nothing is saved
+
+    Uses its own database session, because streaming continues after
+    the request handler has returned. The exchange is saved only when
+    the answer is complete: if the user leaves part-way, nothing is saved.
+    """
+
+    try:
+        with get_db() as db:
+
+            # Permissions are read again from the database, never from the request.
+            user = db.get(User, user_id)
+
+            if user is None or not user.is_active:
+                raise AuthenticationError("Your session has ended. Please sign in again.")
+
+            scope = resolve_search_scope(db, user, document_ids)
+            chat_session = get_or_create_chat_session(db, user, chat_session_id, question)
+
+            yield sse_event("status", {"message": "Searching your documents…"})
+
+            result = prepare_answer(
+                question,
+                scope["permissions"],
+                document_ids=scope["qdrant_document_ids"],
+                display_name_for=display_name_lookup(db, user)
+            )
+
+            answer = None
+
+            if not result["blocked"]:
+                parts = []
+
+                for piece in stream_answer(question, result["chunks"]):
+                    parts.append(piece)
+                    yield sse_event("delta", {"text": piece})
+
+                answer = "".join(parts).strip()
+
+            answer, citations, blocked = answer_outcome(db, user, result, answer)
+            save_exchange(db, chat_session, question, document_ids, answer, citations)
+            saved_session_id = chat_session.id
+
+        # Sent only after the exchange has been committed.
+        yield sse_event("done", {
+            "chat_session_id": saved_session_id,
+            "answer": answer,
+            "blocked": blocked,
+            "citations": citations,
+        })
+
+    except (AuthenticationError, PermissionDeniedError, NotFoundError, InvalidInputError) as error:
+        yield sse_event("error", {"message": str(error)})
+
+    except Exception:
+        logger.exception("Streaming answer failed for user %s", user_id)
+        yield sse_event("error", {"message": STREAM_ERROR_MESSAGE})
 
 
 # --------------------------------
