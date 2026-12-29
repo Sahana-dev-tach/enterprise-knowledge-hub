@@ -3,12 +3,17 @@ Question answering pipeline, shared by the command line (main.py)
 and the API.
 
     Input guardrails → Hybrid retrieval (keyword + semantic, RRF) →
-    Access & relevance guardrails → Answer generation
+    Access & relevance guardrails → Cross-encoder re-ranking →
+    Answer generation
 """
 
 from typing import Callable
 
-from config.settings import DEFAULT_TOP_K
+from config.settings import (
+    DEFAULT_TOP_K,
+    RERANKER_ENABLED,
+    RERANK_CANDIDATES
+)
 from src.answer_generation.answer_generator import generate_answer
 from src.guardrails.guardrail import run_guardrails
 from src.retrieval.retriever import (
@@ -16,6 +21,7 @@ from src.retrieval.retriever import (
     keyword_search,
     rank_hybrid_results
 )
+from src.retrieval.reranker import rerank_chunks
 
 
 def retrieve_relevant_chunks(
@@ -60,7 +66,8 @@ def prepare_answer(
     display_name_for: Callable[[dict], str | None] | None = None
 ) -> dict:
     """
-    Everything before the language model: guardrails and hybrid search.
+    Everything before the language model: guardrails, hybrid search
+    and re-ranking.
     Shared by answer_question and the streaming chat endpoint.
 
     display_name_for: optional function returning the document name to
@@ -81,9 +88,12 @@ def prepare_answer(
     if not pre_check["passed"]:
         return {"blocked": True, "reason": pre_check["reason"], "chunks": []}
 
-    chunks = retrieve_relevant_chunks(query, user_permissions, document_ids)
+    # With re-ranking, fetch more candidates for the cross-encoder to choose from.
+    candidate_count = RERANK_CANDIDATES if RERANKER_ENABLED else DEFAULT_TOP_K
 
-    # Check access and relevance of the retrieved chunks.
+    chunks = retrieve_relevant_chunks(query, user_permissions, document_ids, candidate_count)
+
+    # Check access and relevance of every candidate, before any is chosen.
     post_check = run_guardrails(
         query=query,
         user_permissions=user_permissions,
@@ -93,6 +103,10 @@ def prepare_answer(
 
     if not post_check["passed"]:
         return {"blocked": True, "reason": post_check["reason"], "chunks": []}
+
+    # Keep the chunks that best answer the question (RRF order if disabled).
+    if RERANKER_ENABLED:
+        chunks = rerank_chunks(query, chunks)
 
     if display_name_for is not None:
         chunks = [

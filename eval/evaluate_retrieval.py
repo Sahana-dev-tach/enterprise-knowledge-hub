@@ -1,8 +1,9 @@
 """
 Retrieval quality evaluation.
 
-Measures how well keyword, semantic and hybrid search find the passage
-that answers each question in eval/questions.json. Run it after any
+Measures how well keyword, semantic and hybrid search, and hybrid search
+followed by cross-encoder re-ranking, find the passage that answers each
+question in eval/questions.json. Run it after any
 change to chunking, embeddings or ranking to see whether results got
 better or worse:
 
@@ -32,14 +33,15 @@ from pathlib import Path
 import src.cache.redis_cache as redis_cache
 import src.retrieval.retriever as retriever
 import src.vector_store.vector_store as vector_store
-from config.settings import INPUT_DIR, PROJECT_ROOT
+from config.settings import INPUT_DIR, PROJECT_ROOT, RERANK_CANDIDATES
+from src.retrieval.reranker import load_reranker, rerank_chunks
 from src.ingestion.pipeline import ingest_files, summarise_results
 
 EVAL_DIR = PROJECT_ROOT / "eval"
 QUESTIONS_FILE = EVAL_DIR / "questions.json"
 RESULTS_DIR = EVAL_DIR / "results"
 EVAL_COLLECTION = "rag_evaluation"
-METHODS = ("keyword", "semantic", "hybrid")
+METHODS = ("keyword", "semantic", "hybrid", "reranked")
 
 
 class NoCache:
@@ -127,6 +129,9 @@ def evaluate(questions: list[dict], top_k: int) -> dict:
     per_question = []
     timings = {method: [] for method in METHODS}
 
+    # Load the cross-encoder now, so loading is not timed as a search.
+    load_reranker()
+
     for question in questions:
 
         started = time.perf_counter()
@@ -142,6 +147,20 @@ def evaluate(questions: list[dict], top_k: int) -> dict:
         hybrid = retriever.rank_hybrid_results(question["question"], semantic, keyword, top_k)
         timings["hybrid"].append(time.perf_counter() - started + timings["keyword"][-1] + timings["semantic"][-1])
 
+        # Same as the application with re-ranking: more hybrid candidates,
+        # then the cross-encoder orders them (top_k kept here, so Hit@10
+        # stays comparable; the application keeps RERANK_TOP_K).
+        started = time.perf_counter()
+        candidate_count = max(RERANK_CANDIDATES, top_k)
+        candidates = retriever.rank_hybrid_results(
+            question["question"],
+            retriever.retrieve_chunks(question["question"], permissions, candidate_count),
+            retriever.keyword_search(question["question"], permissions, candidate_count),
+            candidate_count,
+        )
+        reranked = rerank_chunks(question["question"], candidates, top_k)
+        timings["reranked"].append(time.perf_counter() - started)
+
         per_question.append({
             "id": question["id"],
             "question": question["question"],
@@ -150,6 +169,7 @@ def evaluate(questions: list[dict], top_k: int) -> dict:
                 "keyword": first_relevant_rank(keyword, question),
                 "semantic": first_relevant_rank(semantic, question),
                 "hybrid": first_relevant_rank(hybrid, question),
+                "reranked": first_relevant_rank(reranked, question),
             },
         })
 
@@ -171,11 +191,12 @@ def print_report(report: dict):
         return f"{rank:>4}" if rank else "   -"
 
     print("\nRank of the first relevant result ('-' = not in top results)\n")
-    print(f"{'question':<32}{'keyword':>9}{'semantic':>10}{'hybrid':>8}")
-    print("-" * 59)
+    print(f"{'question':<32}{'keyword':>9}{'semantic':>10}{'hybrid':>8}{'reranked':>10}")
+    print("-" * 69)
     for q in report["questions"]:
         ranks = q["ranks"]
-        print(f"{q['id']:<32}{rank_text(ranks['keyword']):>9}{rank_text(ranks['semantic']):>10}{rank_text(ranks['hybrid']):>8}")
+        print(f"{q['id']:<32}{rank_text(ranks['keyword']):>9}{rank_text(ranks['semantic']):>10}"
+              f"{rank_text(ranks['hybrid']):>8}{rank_text(ranks['reranked']):>10}")
 
     print(f"\n{'method':<10}{'Hit@1':>8}{'Hit@3':>8}{'Hit@5':>8}{'Hit@10':>8}{'MRR':>7}{'median ms':>11}")
     print("-" * 60)

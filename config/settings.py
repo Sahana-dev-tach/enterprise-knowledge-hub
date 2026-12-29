@@ -155,6 +155,34 @@ RRF_K = 60
 # Extra relevance given when the full query phrase appears in a chunk.
 PHRASE_MATCH_BOOST = 2
 
+
+# --------------------------------
+# RE-RANKING CONFIGURATION
+# --------------------------------
+
+# Re-rank hybrid search results with a cross-encoder before answering.
+# False keeps the hybrid (RRF) order and DEFAULT_TOP_K chunks.
+RERANKER_ENABLED = True
+
+# Small English cross-encoder (about 90 MB), fast enough on a CPU.
+RERANKER_MODEL_NAME = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+# Exact model version (Hugging Face commit), pinned like the embedding model.
+RERANKER_MODEL_REVISION = "233902d25c440f23af6f7d6e94d2946bac0bee0a"
+
+# Maximum tokens of question + chunk the cross-encoder reads.
+RERANKER_MAX_LENGTH = 512
+
+# Chunks scored per model call. 1 is fastest on a CPU: batches are padded
+# to their longest chunk, and chunk lengths vary a lot (same scores).
+RERANKER_BATCH_SIZE = 1
+
+# Hybrid search candidates passed to the cross-encoder.
+RERANK_CANDIDATES = 20
+
+# Chunks kept after re-ranking and sent to the language model.
+RERANK_TOP_K = 5
+
 # --------------------------------
 # REDIS CONFIGURATION
 # --------------------------------
