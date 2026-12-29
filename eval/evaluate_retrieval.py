@@ -61,11 +61,11 @@ class NoCache:
         return True
 
 
-def use_evaluation_collection():
-    """Point search and storage at the evaluation collection, without cache."""
+def use_evaluation_collection(collection: str = EVAL_COLLECTION):
+    """Point search and storage at an evaluation collection, without cache."""
 
-    vector_store.QDRANT_COLLECTION_NAME = EVAL_COLLECTION
-    retriever.QDRANT_COLLECTION_NAME = EVAL_COLLECTION
+    vector_store.QDRANT_COLLECTION_NAME = collection
+    retriever.QDRANT_COLLECTION_NAME = collection
     redis_cache._client = NoCache()
 
 

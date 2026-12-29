@@ -6,6 +6,7 @@
 # Python virtual environment
 .venv/
 venv/
+.venv-eval/
 
 # Python cache files
 __pycache__/

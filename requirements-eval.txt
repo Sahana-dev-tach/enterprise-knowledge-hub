@@ -1,0 +1,13 @@
+# Answer evaluation with RAGAS (eval/ragas_evaluate.py).
+#
+# Install in a SEPARATE virtual environment, not in .venv: RAGAS needs
+# newer versions of packages the application depends on (for example
+# huggingface_hub and langchain-core), which could break the embedding
+# model. The application's own packages are not needed here.
+#
+#   python -m venv .venv-eval
+#   .venv-eval\Scripts\python -m pip install -r requirements-eval.txt
+
+ragas==0.4.4
+openai>=1.40
+python-dotenv>=1.0
